@@ -1,0 +1,17 @@
+# Backend
+backend/.env
+backend/.venv/
+backend/polymarket.db
+backend/.poly_wallet_key
+backend/__pycache__/
+backend/**/__pycache__/
+backend/*.pyc
+*.pyc
+
+# Frontend
+frontend/node_modules/
+frontend/.next/
+frontend/.env.local
+
+# OS
+.DS_Store

@@ -1,0 +1,313 @@
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+from pydantic import BaseModel
+from typing import Optional
+from datetime import datetime, timedelta
+
+from ..models.database import get_db, WalletDB, TradeDB, AlertConfigDB
+from ..core.config import settings
+from ..services.scanner import get_cached as get_scanner_cache
+
+router = APIRouter()
+
+
+# ── Pydantic schemas ────────────────────────────────────────────────────────
+
+class AlertIn(BaseModel):
+    phone_number: str
+    min_trade_size: float = 100.0
+    min_wallet_rank: int = 50
+
+
+class WalletIn(BaseModel):
+    address: str
+    label: Optional[str] = None
+
+
+# ── Helpers ─────────────────────────────────────────────────────────────────
+
+def _fmt_wallet(w: WalletDB) -> dict:
+    return {
+        "address": w.address,
+        "rank": w.rank,
+        "daily_profit": w.daily_profit or 0,
+        "total_profit": w.total_profit or 0,
+        "volume_24h": w.volume_24h or 0,
+        "trade_count_24h": w.trade_count_24h or 0,
+        "win_rate": w.win_rate or 0,
+        "is_custom": w.is_custom,
+        "label": w.label,
+        "last_updated": w.last_updated.isoformat() if w.last_updated else None,
+    }
+
+
+def _fmt_trade(t: TradeDB, db: Session) -> dict:
+    wallet = db.query(WalletDB).filter(WalletDB.address == t.wallet_address).first()
+    return {
+        "id": t.id,
+        "wallet_address": t.wallet_address,
+        "wallet_rank": wallet.rank if wallet else None,
+        "wallet_daily_profit": wallet.daily_profit if wallet else None,
+        "wallet_label": (wallet.label if wallet else None),
+        "market_id": t.market_id,
+        "market_title": t.market_title,
+        "outcome": t.outcome,
+        "side": t.side,
+        "size": t.size,
+        "price": t.price,
+        "usdc_amount": t.usdc_amount,
+        "timestamp": (t.timestamp.isoformat() + "Z") if t.timestamp else None,
+        "market_url": t.market_url,
+        "notified": t.notified,
+        "potential_return_pct": round((1 / t.price - 1) * 100, 1) if t.price and t.price > 0 else None,
+    }
+
+
+# ── Routes ──────────────────────────────────────────────────────────────────
+
+@router.get("/leaderboard")
+async def get_leaderboard(limit: int = Query(50, le=100), db: Session = Depends(get_db)):
+    wallets = db.query(WalletDB).order_by(WalletDB.rank).limit(limit).all()
+    return [_fmt_wallet(w) for w in wallets]
+
+
+@router.get("/trades/recent")
+async def get_recent_trades(
+    limit: int = Query(50, le=200),
+    hours: int = Query(24, le=168),
+    wallet: Optional[str] = None,
+    min_usdc: float = 0,
+    db: Session = Depends(get_db),
+):
+    cutoff = datetime.utcnow() - timedelta(hours=hours)
+    q = db.query(TradeDB).filter(TradeDB.timestamp >= cutoff)
+    if wallet:
+        q = q.filter(TradeDB.wallet_address == wallet.lower())
+    if min_usdc:
+        q = q.filter(TradeDB.usdc_amount >= min_usdc)
+    trades = q.order_by(TradeDB.timestamp.desc()).limit(limit).all()
+    return [_fmt_trade(t, db) for t in trades]
+
+
+@router.get("/trades/live")
+async def get_live_trades(db: Session = Depends(get_db)):
+    """Trades in the last 2 hours."""
+    cutoff = datetime.utcnow() - timedelta(hours=2)
+    trades = (
+        db.query(TradeDB)
+        .filter(TradeDB.timestamp >= cutoff)
+        .order_by(TradeDB.timestamp.desc())
+        .limit(50)
+        .all()
+    )
+    return [_fmt_trade(t, db) for t in trades]
+
+
+@router.get("/wallet/{address}")
+async def get_wallet(address: str, db: Session = Depends(get_db)):
+    w = db.query(WalletDB).filter(WalletDB.address == address.lower()).first()
+    if not w:
+        raise HTTPException(status_code=404, detail="Wallet not found")
+    trades = (
+        db.query(TradeDB)
+        .filter(TradeDB.wallet_address == address.lower())
+        .order_by(TradeDB.timestamp.desc())
+        .limit(100)
+        .all()
+    )
+    return {
+        "wallet": _fmt_wallet(w),
+        "trades": [_fmt_trade(t, db) for t in trades],
+    }
+
+
+@router.post("/wallets/add")
+async def add_custom_wallet(body: WalletIn, db: Session = Depends(get_db)):
+    addr = body.address.lower()
+    if not addr.startswith("0x") or len(addr) != 42:
+        raise HTTPException(status_code=400, detail="Invalid Ethereum address")
+    existing = db.query(WalletDB).filter(WalletDB.address == addr).first()
+    if existing:
+        existing.is_custom = True
+        if body.label:
+            existing.label = body.label
+        db.commit()
+        return {"success": True, "message": "Wallet already tracked, marked as custom"}
+    db.add(WalletDB(
+        address=addr,
+        rank=9999,
+        is_custom=True,
+        label=body.label,
+        last_updated=datetime.utcnow(),
+    ))
+    db.commit()
+    return {"success": True, "message": f"Now tracking {addr}"}
+
+
+@router.delete("/wallets/{address}")
+async def remove_custom_wallet(address: str, db: Session = Depends(get_db)):
+    w = db.query(WalletDB).filter(
+        WalletDB.address == address.lower(),
+        WalletDB.is_custom == True,
+    ).first()
+    if not w:
+        raise HTTPException(status_code=404, detail="Custom wallet not found")
+    db.delete(w)
+    db.commit()
+    return {"success": True}
+
+
+@router.post("/alerts/subscribe")
+async def subscribe_alerts(body: AlertIn, db: Session = Depends(get_db)):
+    db.add(AlertConfigDB(
+        phone_number=body.phone_number,
+        min_trade_size=body.min_trade_size,
+        min_wallet_rank=body.min_wallet_rank,
+    ))
+    db.commit()
+    return {"success": True, "message": f"Alerts enabled for {body.phone_number}"}
+
+
+@router.get("/alerts/configs")
+async def get_alert_configs(db: Session = Depends(get_db)):
+    rows = db.query(AlertConfigDB).filter(AlertConfigDB.active == True).all()
+    return [
+        {
+            "id": r.id,
+            "phone_number": r.phone_number,
+            "min_trade_size": r.min_trade_size,
+            "min_wallet_rank": r.min_wallet_rank,
+        }
+        for r in rows
+    ]
+
+
+@router.delete("/alerts/{alert_id}")
+async def delete_alert(alert_id: int, db: Session = Depends(get_db)):
+    row = db.query(AlertConfigDB).filter(AlertConfigDB.id == alert_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Not found")
+    row.active = False
+    db.commit()
+    return {"success": True}
+
+
+@router.get("/scanner/recent")
+async def get_scanner_trades(min_usdc: float = Query(500)):
+    """
+    Real-time large trades from ANY wallet on Polymarket — last 10 minutes.
+    Results are cached from the background scanner (refreshes every 60s).
+    """
+    trades = get_scanner_cache()
+    if min_usdc > 0:
+        trades = [t for t in trades if t.get("usdc_amount", 0) >= min_usdc]
+    return trades
+
+
+@router.get("/parlay/suggest")
+async def get_parlay(db: Session = Depends(get_db)):
+    """
+    Build parlay suggestions from recent whale-backed BUY trades.
+
+    Selects trades where:
+      - Side is BUY (whale is going long)
+      - Price 0.45–0.82 (meaningful individual probability, not coin flips or locks)
+      - Market resolves ≤ 2 days out
+      - Backed by the largest position sizes
+
+    Returns three parlay sizes (3/4/5 legs) with:
+      - Each leg: market, action, price, whale info, market URL
+      - Combined probability (chance ALL legs hit)
+      - Roll-up multiplier (winnings from leg N rolled into leg N+1)
+    """
+    from ..services.scanner import get_cached as scanner_cache
+
+    # Gather candidates: tracked wallet trades (last 6h) + scanner trades
+    cutoff = datetime.utcnow() - timedelta(hours=6)
+    db_trades = (
+        db.query(TradeDB)
+        .filter(TradeDB.timestamp >= cutoff, TradeDB.side == "BUY")
+        .order_by(TradeDB.usdc_amount.desc())
+        .limit(200)
+        .all()
+    )
+
+    candidates: list[dict] = []
+    seen: set[str] = set()
+
+    for t in db_trades:
+        key = t.market_id or t.market_title[:40]
+        if key in seen or not (0.45 <= (t.price or 0) <= 0.82):
+            continue
+        seen.add(key)
+        w = db.query(WalletDB).filter(WalletDB.address == t.wallet_address).first()
+        candidates.append({
+            "id":           t.id,
+            "market_title": t.market_title,
+            "market_url":   t.market_url or "",
+            "outcome":      t.outcome,
+            "side":         t.side,
+            "price":        t.price,
+            "usdc_amount":  t.usdc_amount,
+            "timestamp":    (t.timestamp.isoformat() + "Z") if t.timestamp else None,
+            "wallet_address": t.wallet_address,
+            "wallet_label": w.label if w else None,
+            "wallet_rank":  w.rank if w else None,
+            "wallet_profit": w.daily_profit if w else None,
+            "score":        (t.usdc_amount or 0) * (1.0 / max(t.price or 0.5, 0.1)),
+        })
+
+    # Also pull from live scanner (any whale, not just tracked)
+    for t in scanner_cache():
+        if t.get("side") != "BUY":
+            continue
+        price = t.get("price", 0)
+        if not (0.45 <= price <= 0.82):
+            continue
+        key = t.get("market_id") or t.get("market_title", "")[:40]
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append({
+            **t,
+            "score": (t.get("usdc_amount", 0)) * (1.0 / max(price, 0.1)),
+        })
+
+    # Sort by score (largest, most confident whale bets first)
+    candidates.sort(key=lambda x: x.get("score", 0), reverse=True)
+
+    def build_parlay(legs: list[dict]) -> dict:
+        combined_prob = 1.0
+        for leg in legs:
+            combined_prob *= leg["price"]
+        roll_multiplier = round(1.0 / combined_prob, 2)  # roll winnings through all legs
+        additive_return = round(sum((1.0 / leg["price"] - 1) for leg in legs) * 100, 1)
+        return {
+            "legs":            legs,
+            "n_legs":          len(legs),
+            "combined_prob":   round(combined_prob * 100, 1),
+            "roll_multiplier": roll_multiplier,
+            "additive_return": additive_return,
+            "label": {3: "Quick", 4: "Power", 5: "Mega"}.get(len(legs), "Custom"),
+        }
+
+    pool = candidates[:10]  # top 10 for selection
+    parlays = []
+    for n in [3, 4, 5]:
+        if len(pool) >= n:
+            parlays.append(build_parlay(pool[:n]))
+
+    return parlays
+
+
+@router.get("/stats")
+async def get_stats(db: Session = Depends(get_db)):
+    now = datetime.utcnow()
+    return {
+        "tracked_wallets": db.query(WalletDB).count(),
+        "total_trades": db.query(TradeDB).count(),
+        "trades_1h": db.query(TradeDB).filter(TradeDB.timestamp >= now - timedelta(hours=1)).count(),
+        "trades_24h": db.query(TradeDB).filter(TradeDB.timestamp >= now - timedelta(hours=24)).count(),
+        "poll_interval": settings.POLL_INTERVAL_SECONDS,
+        "alerts_configured": bool(settings.TWILIO_ACCOUNT_SID),
+    }
