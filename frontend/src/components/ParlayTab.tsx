@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 
-const POLL_MS = 60_000;
+const POLL_MS = 30_000;
 
 interface Leg {
   market_title: string;
@@ -12,6 +12,7 @@ interface Leg {
   wallet_label: string | null;
   wallet_rank: number | null;
   timestamp: string;
+  ends?: string;
 }
 
 interface Parlay {
@@ -130,6 +131,9 @@ function ParlayCard({ parlay, betAmount }: { parlay: Parlay; betAmount: number }
                   <p className="text-[11px] text-rh-muted mt-1">
                     Bet ${i === 0 ? betAmount : "winnings from leg " + i} → collect ~${legPayout} · {trader} · {timeAgo(leg.timestamp)}
                   </p>
+                  {leg.ends && (
+                    <p className="text-[11px] text-rh-green font-medium mt-0.5">{leg.ends}</p>
+                  )}
                 </div>
               </div>
             );

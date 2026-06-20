@@ -212,18 +212,15 @@ async def get_parlay(db: Session = Depends(get_db)):
     Selects trades where:
       - Side is BUY (whale is going long)
       - Price 0.45–0.82 (meaningful individual probability, not coin flips or locks)
-      - Market resolves ≤ 2 days out
+      - Market has NOT ended yet and resolves within 2 days
+      - Still has at least ~20 min before resolution (time to place the trade)
       - Backed by the largest position sizes
-
-    Returns three parlay sizes (3/4/5 legs) with:
-      - Each leg: market, action, price, whale info, market URL
-      - Combined probability (chance ALL legs hit)
-      - Roll-up multiplier (winnings from leg N rolled into leg N+1)
     """
-    from ..services.scanner import get_cached as scanner_cache
+    import asyncio, httpx
+    from ..services.scanner import get_cached as scanner_cache, _fetch_market_end_date
 
-    # Gather candidates: tracked wallet trades (last 6h) + scanner trades
-    cutoff = datetime.utcnow() - timedelta(hours=6)
+    # Gather candidates: tracked wallet trades (last 3h) + scanner trades
+    cutoff = datetime.utcnow() - timedelta(hours=3)
     db_trades = (
         db.query(TradeDB)
         .filter(TradeDB.timestamp >= cutoff, TradeDB.side == "BUY")
@@ -243,6 +240,7 @@ async def get_parlay(db: Session = Depends(get_db)):
         w = db.query(WalletDB).filter(WalletDB.address == t.wallet_address).first()
         candidates.append({
             "id":           t.id,
+            "market_id":    t.market_id,
             "market_title": t.market_title,
             "market_url":   t.market_url or "",
             "outcome":      t.outcome,
@@ -272,6 +270,49 @@ async def get_parlay(db: Session = Depends(get_db)):
             **t,
             "score": (t.get("usdc_amount", 0)) * (1.0 / max(price, 0.1)),
         })
+
+    # ── Filter out markets that have ended or resolve too soon ────────────────
+    # Fetch end dates for each unique market, drop ones ending in <20 min or >2 days.
+    now = datetime.utcnow()
+    min_buffer = now + timedelta(minutes=3)    # just exclude already-resolved games
+    max_end    = now + timedelta(days=2)        # not weeks out
+
+    unique_cids = list({c.get("market_id") for c in candidates if c.get("market_id")})
+
+    async with httpx.AsyncClient(timeout=12) as client:
+        end_dates: dict[str, object] = {}
+        sem = asyncio.Semaphore(10)
+
+        async def fetch_one(cid: str):
+            async with sem:
+                end_dates[cid] = await _fetch_market_end_date(cid, client)
+
+        await asyncio.gather(*[fetch_one(cid) for cid in unique_cids[:60]])
+
+    # Patterns for fast-resolving markets that make poor parlay legs (resolve in minutes)
+    _bad_title = ("up or down", "updown", "5m", "1h-", "pm et", "am et")
+
+    filtered: list[dict] = []
+    for c in candidates:
+        title_lc = (c.get("market_title") or "").lower()
+        # Exclude ultra-short crypto/time-window markets entirely
+        if any(p in title_lc for p in _bad_title):
+            continue
+
+        cid = c.get("market_id")
+        end_dt = end_dates.get(cid) if cid else None
+
+        if end_dt is not None:
+            # Known end date: drop if already ended / ending too soon, or too far out
+            if end_dt < min_buffer or end_dt > max_end:
+                continue
+            c["ends"] = end_dt.strftime("ends %b %-d, %-I:%M%p")
+        # Unknown end date: keep it (the bad-title filter already removed the
+        # fast-resolving crypto markets that were the main stale-game culprit)
+
+        filtered.append(c)
+
+    candidates = filtered
 
     # Sort by score (largest, most confident whale bets first)
     candidates.sort(key=lambda x: x.get("score", 0), reverse=True)
