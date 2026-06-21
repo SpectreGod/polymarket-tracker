@@ -350,6 +350,33 @@ async def get_parlay(db: Session = Depends(get_db)):
     return parlays
 
 
+@router.get("/whale-of-day")
+async def whale_of_day(db: Session = Depends(get_db)):
+    """FREE — biggest single trade in the last 24h, for the shareable graphic."""
+    cutoff = datetime.utcnow() - timedelta(hours=24)
+    t = (
+        db.query(TradeDB)
+        .filter(TradeDB.timestamp >= cutoff, TradeDB.usdc_amount > 0)
+        .order_by(TradeDB.usdc_amount.desc())
+        .first()
+    )
+    if not t:
+        return {"available": False}
+    w = db.query(WalletDB).filter(WalletDB.address == t.wallet_address).first()
+    ret = round((1 / t.price - 1) * 100, 1) if t.price and 0 < t.price < 1 else None
+    return {
+        "available": True,
+        "trader": (w.label if w and w.label else None) or f"Whale #{w.rank}" if w and w.rank else "Anon Whale",
+        "trader_profit": (w.daily_profit if w else None),
+        "market_title": t.market_title,
+        "outcome": t.outcome,
+        "side": t.side,
+        "price": t.price,
+        "usdc_amount": t.usdc_amount,
+        "potential_return_pct": ret,
+    }
+
+
 @router.get("/stats")
 async def get_stats(db: Session = Depends(get_db)):
     now = datetime.utcnow()
@@ -411,3 +438,34 @@ async def billing_webhook(request: Request, stripe_signature: Optional[str] = He
     payload = await request.body()
     billing.handle_webhook(payload, stripe_signature or "")
     return {"received": True}
+
+
+@router.get("/billing/grant")
+async def billing_grant(key: str, email: str, db: Session = Depends(get_db)):
+    """Owner-only: grant comp premium access. Returns a one-tap unlock URL."""
+    import secrets as _secrets
+    from ..models.database import SubscriberDB
+    if not settings.ADMIN_KEY or key != settings.ADMIN_KEY:
+        raise HTTPException(status_code=403, detail="forbidden")
+
+    sub = db.query(SubscriberDB).filter(SubscriberDB.email == email).first()
+    if not sub:
+        sub = SubscriberDB(
+            email=email,
+            stripe_customer_id="comp",
+            stripe_subscription_id=f"comp_{_secrets.token_hex(6)}",
+            access_token=_secrets.token_urlsafe(24),
+            status="active",
+            created_at=datetime.utcnow(),
+        )
+        db.add(sub)
+    else:
+        sub.status = "active"
+        if not sub.access_token:
+            sub.access_token = _secrets.token_urlsafe(24)
+    db.commit()
+    return {
+        "email": email,
+        "access_token": sub.access_token,
+        "unlock_url": f"{settings.APP_URL}/?access={sub.access_token}",
+    }

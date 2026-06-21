@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
+import { api } from "@/lib/api";
 
 const POLL_MS = 30_000;
 
@@ -178,13 +179,15 @@ export default function ParlayTab() {
 
   async function load() {
     try {
-      const res = await fetch("/api/parlay/suggest");
-      const data: Parlay[] = await res.json();
-      setParlays(data);
-      if (data.length && !data.find(p => p.label === selected)) {
-        setSelected(data[0].label);
+      const data = await api.parlay();
+      const list: Parlay[] = Array.isArray(data) ? data : [];
+      setParlays(list);
+      if (list.length && !list.find(p => p.label === selected)) {
+        setSelected(list[0].label);
       }
-    } catch {}
+    } catch {
+      setParlays([]);
+    }
     finally { setLoading(false); }
   }
 

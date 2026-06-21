@@ -67,9 +67,12 @@ export default function WalletModal({ wallet, onClose }: { wallet: Wallet; onClo
 
         {/* Action buttons */}
         <div className="flex gap-3 px-5 py-3 border-b border-rh-border shrink-0">
-          <a href={`https://polymarket.com/us/profile/${wallet.address}`}
+          {/* Non-/us/ path + new tab = opens in browser (shows full portfolio),
+              not the app which can't display other users' profiles */}
+          <a href={`https://polymarket.com/profile/${wallet.address}`}
+             target="_blank" rel="noopener noreferrer"
              className="flex-1 py-2.5 rounded-xl bg-rh-green text-white text-center text-[13px] font-semibold">
-            Polymarket Profile →
+            View Portfolio →
           </a>
           <a href={`https://polygonscan.com/address/${wallet.address}`}
              target="_blank" rel="noopener noreferrer"

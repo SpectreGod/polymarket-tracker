@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     STRIPE_WEBHOOK_SECRET: Optional[str] = None
     APP_URL: str = "https://copy-whales.vercel.app"  # for Stripe redirect URLs
     SUBSCRIPTION_PRICE_LABEL: str = "$29/mo"
+    ADMIN_KEY: Optional[str] = None   # for owner comp-access grants
 
     # DB
     DB_PATH: str = "polymarket.db"

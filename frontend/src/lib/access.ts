@@ -59,9 +59,19 @@ export async function startCheckout(email: string): Promise<void> {
 }
 
 // On return from Stripe, the URL has ?session_id=... — exchange it for a token.
+// Also supports ?access=TOKEN for owner/comp grant links.
 export async function activateFromUrl(): Promise<boolean> {
   if (typeof window === "undefined") return false;
   const params = new URLSearchParams(window.location.search);
+
+  // Direct token grant (owner comp access)
+  const granted = params.get("access");
+  if (granted) {
+    setToken(granted);
+    window.history.replaceState({}, "", window.location.pathname);
+    return true;
+  }
+
   const sessionId = params.get("session_id");
   if (!sessionId) return false;
   try {
