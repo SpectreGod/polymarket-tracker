@@ -27,6 +27,13 @@ class Settings(BaseSettings):
     # CORS — space-separated list of allowed origins, e.g. "https://myapp.vercel.app"
     ALLOWED_ORIGINS: str = "http://localhost:3000 http://localhost:3001"
 
+    # ── Stripe billing (leave blank to keep everything free until you set up) ──
+    STRIPE_SECRET_KEY: Optional[str] = None
+    STRIPE_PRICE_ID: Optional[str] = None          # the monthly subscription price ID
+    STRIPE_WEBHOOK_SECRET: Optional[str] = None
+    APP_URL: str = "https://copy-whales.vercel.app"  # for Stripe redirect URLs
+    SUBSCRIPTION_PRICE_LABEL: str = "$29/mo"
+
     # DB
     DB_PATH: str = "polymarket.db"
 

@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Header
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from typing import Optional
@@ -7,6 +7,15 @@ from datetime import datetime, timedelta
 from ..models.database import get_db, WalletDB, TradeDB, AlertConfigDB
 from ..core.config import settings
 from ..services.scanner import get_cached as get_scanner_cache
+from ..services import billing
+
+
+def require_subscription(x_access_token: Optional[str] = Header(None)):
+    """Gate premium endpoints. If billing is disabled, everything stays free."""
+    if not billing.billing_enabled():
+        return  # free mode — no Stripe keys configured yet
+    if not billing.is_active_token(x_access_token or ""):
+        raise HTTPException(status_code=402, detail="Subscription required")
 
 router = APIRouter()
 
@@ -192,7 +201,7 @@ async def delete_alert(alert_id: int, db: Session = Depends(get_db)):
     return {"success": True}
 
 
-@router.get("/scanner/recent")
+@router.get("/scanner/recent", dependencies=[Depends(require_subscription)])
 async def get_scanner_trades(min_usdc: float = Query(500)):
     """
     Real-time large trades from ANY wallet on Polymarket — last 10 minutes.
@@ -204,7 +213,7 @@ async def get_scanner_trades(min_usdc: float = Query(500)):
     return trades
 
 
-@router.get("/parlay/suggest")
+@router.get("/parlay/suggest", dependencies=[Depends(require_subscription)])
 async def get_parlay(db: Session = Depends(get_db)):
     """
     Build parlay suggestions from recent whale-backed BUY trades.
@@ -351,4 +360,54 @@ async def get_stats(db: Session = Depends(get_db)):
         "trades_24h": db.query(TradeDB).filter(TradeDB.timestamp >= now - timedelta(hours=24)).count(),
         "poll_interval": settings.POLL_INTERVAL_SECONDS,
         "alerts_configured": bool(settings.TWILIO_ACCOUNT_SID),
+        "billing_enabled": billing.billing_enabled(),
+        "price_label": settings.SUBSCRIPTION_PRICE_LABEL,
     }
+
+
+# ── Billing / subscriptions ──────────────────────────────────────────────────
+
+class CheckoutIn(BaseModel):
+    email: Optional[str] = None
+
+
+@router.get("/billing/config")
+async def billing_config():
+    """Tell the frontend whether the paywall is active and the price."""
+    return {
+        "enabled": billing.billing_enabled(),
+        "price_label": settings.SUBSCRIPTION_PRICE_LABEL,
+    }
+
+
+@router.post("/billing/checkout")
+async def billing_checkout(body: CheckoutIn):
+    if not billing.billing_enabled():
+        raise HTTPException(status_code=400, detail="Billing not configured")
+    url = billing.create_checkout_session(body.email or "")
+    if not url:
+        raise HTTPException(status_code=500, detail="Could not create checkout")
+    return {"url": url}
+
+
+@router.get("/billing/activate")
+async def billing_activate(session_id: str):
+    """Called after Stripe redirect — verifies payment, returns access token."""
+    result = billing.activate_from_session(session_id)
+    if not result:
+        raise HTTPException(status_code=400, detail="Payment not verified")
+    return result
+
+
+@router.get("/billing/status")
+async def billing_status(x_access_token: Optional[str] = Header(None)):
+    if not billing.billing_enabled():
+        return {"active": True, "billing_enabled": False}
+    return {"active": billing.is_active_token(x_access_token or ""), "billing_enabled": True}
+
+
+@router.post("/billing/webhook")
+async def billing_webhook(request: Request, stripe_signature: Optional[str] = Header(None)):
+    payload = await request.body()
+    billing.handle_webhook(payload, stripe_signature or "")
+    return {"received": True}

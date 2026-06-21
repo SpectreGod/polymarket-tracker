@@ -72,6 +72,18 @@ class AlertConfigDB(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
+class SubscriberDB(Base):
+    __tablename__ = "subscribers"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    email = Column(String, index=True)
+    stripe_customer_id = Column(String)
+    stripe_subscription_id = Column(String)
+    access_token = Column(String, index=True)
+    status = Column(String, default="active")   # active | canceled
+    created_at = Column(DateTime, default=datetime.utcnow)
+    current_period_end = Column(DateTime, nullable=True)
+
+
 def init_db():
     Base.metadata.create_all(bind=engine)
 

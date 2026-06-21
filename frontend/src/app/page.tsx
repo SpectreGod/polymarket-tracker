@@ -7,8 +7,11 @@ import LiveFeed from "@/components/LiveFeed";
 import ScannerFeed from "@/components/ScannerFeed";
 import ParlayTab from "@/components/ParlayTab";
 import WalletModal from "@/components/WalletModal";
+import Paywall from "@/components/Paywall";
+import { getToken, activateFromUrl, getBillingConfig } from "@/lib/access";
 
 type Tab = "scanner" | "whales" | "high-return" | "parlay";
+const PREMIUM_TABS: Tab[] = ["scanner", "parlay"];
 
 export default function HomePage() {
   const [wallets,  setWallets]  = useState<Wallet[]>([]);
@@ -18,6 +21,26 @@ export default function HomePage() {
   const [tab,      setTab]      = useState<Tab>("scanner");
   const [offline,  setOffline]  = useState(false);
   const [sideOpen, setSideOpen] = useState(false);
+
+  // Billing / access state
+  const [billingOn,  setBillingOn]  = useState(false);
+  const [hasAccess,  setHasAccess]  = useState(true);   // true until we learn billing is on
+  const [priceLabel, setPriceLabel] = useState("$29/mo");
+
+  useEffect(() => {
+    (async () => {
+      // 1. If returning from Stripe, exchange session for an access token
+      await activateFromUrl();
+      // 2. Learn whether the paywall is active
+      const cfg = await getBillingConfig();
+      setBillingOn(cfg.enabled);
+      setPriceLabel(cfg.price_label);
+      // 3. Access = billing off (free) OR we hold a token
+      setHasAccess(!cfg.enabled || !!getToken());
+    })();
+  }, []);
+
+  const locked = (t: Tab) => billingOn && !hasAccess && PREMIUM_TABS.includes(t);
 
   const load = useCallback(async () => {
     try {
@@ -126,17 +149,31 @@ export default function HomePage() {
                     : "border-transparent text-rh-muted hover:text-rh-text"
                 }`}
               >
-                {t.label}
+                <span className="inline-flex items-center gap-1">
+                  {t.label}
+                  {locked(t.key) && (
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none">
+                      <path d="M6 10V8a6 6 0 1112 0v2m-9 0h6m-9 0a2 2 0 00-2 2v6a2 2 0 002 2h12a2 2 0 002-2v-6a2 2 0 00-2-2H6z"
+                        stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"/>
+                    </svg>
+                  )}
+                </span>
               </button>
             ))}
           </div>
 
           {/* Feed */}
           <div className="flex-1 overflow-hidden">
-            {tab === "scanner"     && <ScannerFeed minUsdc={100} />}
-            {tab === "parlay"      && <ParlayTab />}
-            {tab === "whales"      && <LiveFeed initialTrades={trades} filter="all" />}
-            {tab === "high-return" && <LiveFeed initialTrades={trades} filter="high-return" />}
+            {locked(tab) ? (
+              <Paywall priceLabel={priceLabel} />
+            ) : (
+              <>
+                {tab === "scanner"     && <ScannerFeed minUsdc={100} />}
+                {tab === "parlay"      && <ParlayTab />}
+                {tab === "whales"      && <LiveFeed initialTrades={trades} filter="all" />}
+                {tab === "high-return" && <LiveFeed initialTrades={trades} filter="high-return" />}
+              </>
+            )}
           </div>
         </main>
       </div>
